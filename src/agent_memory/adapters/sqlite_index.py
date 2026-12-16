@@ -3,72 +3,30 @@
 from __future__ import annotations
 
 import json
-import re
 import sqlite3
 import struct
-import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from agent_memory.adapters.sqlite_schema import (
+    has_required_tags,
+    init_schema,
+    row_to_meta,
+    row_to_usage_stats,
+    safe_fts_query,
+    scope_prefilter,
+)
 from agent_memory.domain import (
     AccessScope,
     DocumentMeta,
     DocumentRecord,
     IndexEntry,
     StorageError,
+    UsageStatsRow,
     ValidationError,
     cosine_dot,
 )
-
-_TOKEN_RE = re.compile(r"[^\W_]+")
-
-
-def _safe_fts_query(raw_query: str) -> str:
-    tokens = _TOKEN_RE.findall(raw_query)
-    if not tokens:
-        return ""
-    return " OR ".join('"' + tok.replace('"', '""') + '"' for tok in tokens)
-
-
-def _scope_prefilter(scope: AccessScope, column: str = "d.uri") -> tuple[str, list[Any]]:
-    if "memory://*" in scope.read_scopes:
-        return ("1 = 1", [])
-    if not scope.read_scopes:
-        return ("0 = 1", [])
-    clauses: list[str] = []
-    params: list[Any] = []
-    for pattern in scope.read_scopes:
-        if pattern.endswith("/*"):
-            prefix = pattern[:-1]
-            clauses.append(f"substr({column}, 1, ?) = ?")
-            params.extend([len(prefix), prefix])
-        else:
-            clauses.append(f"{column} = ?")
-            params.append(pattern)
-    return (f"({' OR '.join(clauses)})", params)
-
-
-def _row_to_meta(row: sqlite3.Row) -> DocumentMeta:
-    return DocumentMeta(
-        uri=row["uri"],
-        kind=row["kind"],
-        title=row["title"],
-        tags=tuple(json.loads(row["tags_json"])),
-        author=row["author"],
-        created_at=row["created_at"],
-        updated_at=row["updated_at"],
-        trace_id=row["trace_id"],
-        envelope_id=row["envelope_id"],
-        source_uris=tuple(json.loads(row["source_uris_json"])),
-        sha256=row["sha256"],
-        size_bytes=int(row["size_bytes"]),
-        schema_version=int(row["schema_version"]),
-    )
-
-
-def _has_required_tags(meta: DocumentMeta, required: tuple[str, ...]) -> bool:
-    return not required or set(required).issubset(set(meta.tags))
 
 
 class SqliteSearchIndex:
@@ -85,65 +43,9 @@ class SqliteSearchIndex:
                 check_same_thread=False,
             )
             self._conn.row_factory = sqlite3.Row
-            self._init_schema()
+            init_schema(self._conn)
         except sqlite3.Error as exc:
             raise StorageError(f"Failed initializing SQLite index at {db_path.name}: {exc}") from exc
-
-    def _init_schema(self) -> None:
-        self._conn.execute("PRAGMA busy_timeout=5000")
-        for attempt in range(10):
-            try:
-                mode_row = self._conn.execute("PRAGMA journal_mode").fetchone()
-                if not mode_row or str(mode_row[0]).lower() != "wal":
-                    self._conn.execute("PRAGMA journal_mode=WAL")
-                self._conn.execute("PRAGMA foreign_keys=ON")
-                self._conn.executescript(
-                    """
-                    CREATE TABLE IF NOT EXISTS documents (
-                        uri TEXT PRIMARY KEY,
-                        namespace TEXT NOT NULL,
-                        kind TEXT NOT NULL,
-                        title TEXT NOT NULL,
-                        tags_json TEXT NOT NULL,
-                        author TEXT NOT NULL,
-                        created_at TEXT NOT NULL,
-                        updated_at TEXT NOT NULL,
-                        trace_id TEXT NOT NULL,
-                        envelope_id TEXT NOT NULL,
-                        source_uris_json TEXT NOT NULL,
-                        sha256 TEXT NOT NULL,
-                        size_bytes INTEGER NOT NULL,
-                        schema_version INTEGER NOT NULL
-                    );
-                    CREATE INDEX IF NOT EXISTS idx_documents_updated_uri
-                        ON documents(updated_at DESC, uri ASC);
-                    CREATE INDEX IF NOT EXISTS idx_documents_ns_kind
-                        ON documents(namespace, kind);
-                    CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(
-                        uri UNINDEXED,
-                        title,
-                        tags,
-                        body,
-                        tokenize='unicode61'
-                    );
-                    CREATE TABLE IF NOT EXISTS doc_embeddings (
-                        uri TEXT PRIMARY KEY REFERENCES documents(uri) ON DELETE CASCADE,
-                        model TEXT NOT NULL,
-                        dims INTEGER NOT NULL,
-                        content_sha256 TEXT NOT NULL,
-                        vector_blob BLOB NOT NULL
-                    );
-                    """
-                )
-                return
-            except sqlite3.OperationalError as exc:
-                msg = str(exc).lower()
-                if "fts5" in msg or "no such module" in msg:
-                    raise StorageError(f"SQLite FTS5 extension is required: {exc}") from exc
-                if "locked" in msg and attempt < 9:
-                    time.sleep(0.02)
-                    continue
-                raise
 
     def close(self) -> None:
         self._conn.close()
@@ -161,8 +63,9 @@ class SqliteSearchIndex:
             INSERT OR REPLACE INTO documents (
                 uri, namespace, kind, title, tags_json, author,
                 created_at, updated_at, trace_id, envelope_id,
-                source_uris_json, sha256, size_bytes, schema_version
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                source_uris_json, sha256, size_bytes, schema_version,
+                pinned, status, supersedes_json, superseded_by, code_refs_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 meta.uri,
@@ -179,6 +82,11 @@ class SqliteSearchIndex:
                 meta.sha256,
                 meta.size_bytes,
                 meta.schema_version,
+                1 if meta.pinned else 0,
+                meta.status,
+                json.dumps(list(meta.supersedes)),
+                meta.superseded_by,
+                json.dumps(list(meta.code_refs)),
             ),
         )
         self._conn.execute("DELETE FROM docs_fts WHERE uri = ?", (meta.uri,))
@@ -257,13 +165,16 @@ class SqliteSearchIndex:
         namespace: str | None = None,
         kind: str | None = None,
         tags: tuple[str, ...] = (),
+        include_superseded: bool = False,
     ) -> list[tuple[DocumentMeta, str, float]]:
-        fts_query = _safe_fts_query(query)
+        fts_query = safe_fts_query(query)
         if not fts_query or not scope.read_scopes:
             return []
-        scope_sql, scope_params = _scope_prefilter(scope, "d.uri")
+        scope_sql, scope_params = scope_prefilter(scope, "d.uri")
         where_parts = ["docs_fts MATCH ?", scope_sql]
         params: list[Any] = [fts_query, *scope_params]
+        if not include_superseded:
+            where_parts.append("d.status = 'active'")
         if namespace is not None:
             where_parts.append("d.namespace = ?")
             params.append(namespace)
@@ -285,8 +196,8 @@ class SqliteSearchIndex:
         try:
             cursor = self._conn.execute(sql, params)
             for row in cursor:
-                meta = _row_to_meta(row)
-                if not scope.can_read(meta.uri) or not _has_required_tags(meta, tags):
+                meta = row_to_meta(row)
+                if not scope.can_read(meta.uri) or not has_required_tags(meta, tags):
                     continue
                 results.append((meta, str(row["hit_snippet"] or ""), -float(row["rank_score"])))
                 if len(results) >= limit:
@@ -305,11 +216,12 @@ class SqliteSearchIndex:
         namespace: str | None = None,
         kind: str | None = None,
         tags: tuple[str, ...] = (),
+        include_superseded: bool = False,
     ) -> list[tuple[DocumentMeta, float]]:
         if not scope.read_scopes or not query_vector:
             return []
         dims = len(query_vector)
-        scope_sql, scope_params = _scope_prefilter(scope, "d.uri")
+        scope_sql, scope_params = scope_prefilter(scope, "d.uri")
         where_parts = [
             "e.content_sha256 = d.sha256",
             "e.model = ?",
@@ -317,6 +229,8 @@ class SqliteSearchIndex:
             scope_sql,
         ]
         params: list[Any] = [model, dims, *scope_params]
+        if not include_superseded:
+            where_parts.append("d.status = 'active'")
         if namespace is not None:
             where_parts.append("d.namespace = ?")
             params.append(namespace)
@@ -334,8 +248,8 @@ class SqliteSearchIndex:
         try:
             cursor = self._conn.execute(sql, params)
             for row in cursor:
-                meta = _row_to_meta(row)
-                if not scope.can_read(meta.uri) or not _has_required_tags(meta, tags):
+                meta = row_to_meta(row)
+                if not scope.can_read(meta.uri) or not has_required_tags(meta, tags):
                     continue
                 blob = bytes(row["vector_blob"])
                 if len(blob) != dims * 4:
@@ -359,12 +273,15 @@ class SqliteSearchIndex:
         kind: str | None = None,
         tags: tuple[str, ...] = (),
         limit: int = 50,
+        include_superseded: bool = False,
     ) -> list[DocumentMeta]:
         if not scope.read_scopes:
             return []
-        scope_sql, scope_params = _scope_prefilter(scope, "d.uri")
+        scope_sql, scope_params = scope_prefilter(scope, "d.uri")
         where_parts = [scope_sql]
         params: list[Any] = list(scope_params)
+        if not include_superseded:
+            where_parts.append("d.status = 'active'")
         if namespace is not None:
             where_parts.append("d.namespace = ?")
             params.append(namespace)
@@ -380,8 +297,8 @@ class SqliteSearchIndex:
         items: list[DocumentMeta] = []
         try:
             for row in self._conn.execute(sql, params):
-                meta = _row_to_meta(row)
-                if not scope.can_read(meta.uri) or not _has_required_tags(meta, tags):
+                meta = row_to_meta(row)
+                if not scope.can_read(meta.uri) or not has_required_tags(meta, tags):
                     continue
                 items.append(meta)
                 if len(items) >= limit:
@@ -422,3 +339,58 @@ class SqliteSearchIndex:
             return (vec_count, total)
         except sqlite3.Error as exc:
             raise StorageError(f"SQLite coverage query failed: {exc}") from exc
+
+    def replace_usage_stats(self, rows: Sequence[UsageStatsRow]) -> None:
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute("DELETE FROM usage_stats")
+                for row in rows:
+                    self._conn.execute(
+                        """
+                        INSERT OR REPLACE INTO usage_stats (
+                            uri, inject_count, fetch_count, cite_count, last_used_at
+                        ) VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (
+                            row.uri,
+                            int(row.inject_count),
+                            int(row.fetch_count),
+                            int(row.cite_count),
+                            row.last_used_at,
+                        ),
+                    )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+        except sqlite3.Error as exc:
+            raise StorageError(f"SQLite replace_usage_stats failed: {exc}") from exc
+
+    def query_usage_stats(
+        self,
+        *,
+        scope: AccessScope,
+        limit: int = 50,
+    ) -> list[UsageStatsRow]:
+        if not scope.read_scopes or limit <= 0:
+            return []
+        scope_sql, scope_params = scope_prefilter(scope, "u.uri")
+        sql = f"""
+            SELECT u.*
+            FROM usage_stats u
+            WHERE {scope_sql}
+            ORDER BY (u.inject_count + u.fetch_count + u.cite_count) DESC, u.last_used_at DESC, u.uri ASC
+        """
+        results: list[UsageStatsRow] = []
+        try:
+            for row in self._conn.execute(sql, scope_params):
+                stats_row = row_to_usage_stats(row)
+                if not scope.can_read(stats_row.uri):
+                    continue
+                results.append(stats_row)
+                if len(results) >= limit:
+                    break
+        except sqlite3.Error as exc:
+            raise StorageError(f"SQLite query_usage_stats failed: {exc}") from exc
+        return results

@@ -2,19 +2,26 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Literal
 
 SCHEMA_VERSION = 1
 DEFAULT_MAX_DOCUMENT_BYTES = 1_048_576
+DEFAULT_INDEX_CAP_LINES = 150
+DEFAULT_INDEX_CAP_BYTES = 8192
 EPOCH_SENTINEL_UTC = "1970-01-01T00:00:00Z"
 
 DocumentKind = Literal["note", "session", "decision", "artifact"]
+DocumentStatus = Literal["active", "superseded"]
+UsageOp = Literal["get", "inject", "cite"]
 EmbeddingStatus = Literal["disabled", "indexed", "degraded"]
 SearchMode = Literal["bm25", "hybrid_rrf", "bm25_fallback"]
 
 VALID_KINDS: frozenset[str] = frozenset({"note", "session", "decision", "artifact"})
+VALID_STATUSES: frozenset[str] = frozenset({"active", "superseded"})
+VALID_USAGE_OPS: frozenset[str] = frozenset({"get", "inject", "cite"})
 
 
 class AgentMemoryError(Exception):
@@ -91,6 +98,11 @@ class DocumentMeta:
     sha256: str = ""
     size_bytes: int = 0
     schema_version: int = SCHEMA_VERSION
+    pinned: bool = False
+    status: DocumentStatus = "active"
+    supersedes: tuple[str, ...] = ()
+    superseded_by: str = ""
+    code_refs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -181,6 +193,31 @@ class ReindexReport:
     skipped: int
     warnings: tuple[str, ...]
     embedding_status: EmbeddingStatus
+    checked_only: bool = False
+    indexes_written: tuple[str, ...] = ()
+    usage_events_projected: int = 0
+
+
+@dataclass(frozen=True)
+class UsageEvent:
+    """Append-only usage telemetry event (var/usage.jsonl)."""
+
+    ts: str
+    op: UsageOp
+    uri: str
+    actor: str
+    trace_id: str = ""
+
+
+@dataclass(frozen=True)
+class UsageStatsRow:
+    """Projected per-URI usage counters stored in disposable index.sqlite."""
+
+    uri: str
+    inject_count: int
+    fetch_count: int
+    cite_count: int
+    last_used_at: str
 
 
 def format_utc_iso(dt: datetime) -> str:
@@ -236,3 +273,56 @@ def validate_optional_id(raw: str, field_name: str) -> str:
     if any(ch.isspace() or ord(ch) < 32 for ch in cleaned) or len(cleaned) > 128:
         raise ValidationError(f"Invalid {field_name} {raw!r}: invalid characters or length > 128.")
     return cleaned
+
+
+def validate_status(raw: str) -> DocumentStatus:
+    """Validate document lifecycle status ('active' or 'superseded')."""
+    if not isinstance(raw, str):
+        raise ValidationError(f"Document status must be a string, got {type(raw).__name__}.")
+    cleaned = raw.strip()
+    if cleaned not in VALID_STATUSES:
+        allowed = ", ".join(sorted(VALID_STATUSES))
+        raise ValidationError(f"Invalid status {raw!r}: expected one of {allowed}.")
+    return cleaned  # type: ignore[return-value]
+
+
+def validate_code_ref(raw: str) -> str:
+    """Validate a repo-relative code_refs path (no leading '/', no '..', no backslash, <= 256 chars)."""
+    if not isinstance(raw, str):
+        raise ValidationError("code_ref must be a string.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ValidationError(f"Invalid code_ref {raw!r}: contains control characters.")
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValidationError("code_ref must not be empty.")
+    if len(cleaned) > 256:
+        raise ValidationError(f"Invalid code_ref {raw!r}: exceeds 256 characters.")
+    if cleaned.startswith("/"):
+        raise ValidationError(f"Invalid code_ref {raw!r}: must be repo-relative (no leading '/').")
+    if "\\" in cleaned:
+        raise ValidationError(f"Invalid code_ref {raw!r}: backslashes are not allowed.")
+    parts = cleaned.split("/")
+    if any(seg in {"", ".", ".."} for seg in parts):
+        raise ValidationError(f"Invalid code_ref {raw!r}: contains invalid path segment.")
+    return cleaned
+
+
+def validate_usage_op(raw: str) -> UsageOp:
+    """Validate usage telemetry operation ('get', 'inject', or 'cite')."""
+    if not isinstance(raw, str):
+        raise ValidationError(f"Usage op must be a string, got {type(raw).__name__}.")
+    cleaned = raw.strip()
+    if cleaned not in VALID_USAGE_OPS:
+        allowed = ", ".join(sorted(VALID_USAGE_OPS))
+        raise ValidationError(f"Invalid usage op {raw!r}: expected one of {allowed}.")
+    return cleaned  # type: ignore[return-value]
+
+
+def validate_non_negative_float(raw: float | int, field_name: str = "value") -> float:
+    """Validate a finite non-negative float (rejects bool, NaN, inf, and negative numbers)."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValidationError(f"{field_name} must be a non-negative number, got {type(raw).__name__}.")
+    val = float(raw)
+    if math.isnan(val) or math.isinf(val) or val < 0.0:
+        raise ValidationError(f"Invalid {field_name} {raw!r}: must be a finite number >= 0.0.")
+    return val

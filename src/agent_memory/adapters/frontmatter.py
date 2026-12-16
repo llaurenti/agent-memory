@@ -19,8 +19,10 @@ from agent_memory.domain import (
     format_utc_iso,
     parse_actor_id,
     parse_memory_uri,
+    validate_code_ref,
     validate_kind,
     validate_optional_id,
+    validate_status,
     validate_tag,
     validate_title,
 )
@@ -38,6 +40,11 @@ _CANONICAL_KEYS: frozenset[str] = frozenset(
         "trace_id",
         "envelope_id",
         "source_uris",
+        "pinned",
+        "status",
+        "supersedes",
+        "superseded_by",
+        "code_refs",
     }
 )
 _KEY_LINE_RE = re.compile(r"\A([A-Za-z_][A-Za-z0-9_.-]*):(?:\s*(.*))?\Z")
@@ -316,6 +323,48 @@ def parse_markdown_document(raw_bytes: bytes, uri: MemoryUri) -> DocumentRecord:
     else:
         source_uris = ()
 
+    if "pinned" in fm_data:
+        raw_pinned = fm_data["pinned"]
+        if not isinstance(raw_pinned, bool):
+            raise ValidationError(f"Frontmatter pinned must be a boolean, got {raw_pinned!r}.")
+        pinned = raw_pinned
+    else:
+        pinned = False
+
+    if "status" in fm_data:
+        raw_status = fm_data["status"]
+        if not isinstance(raw_status, str):
+            raise ValidationError(f"Frontmatter status must be a string, got {raw_status!r}.")
+        status = validate_status(raw_status)
+    else:
+        status = "active"
+
+    if "supersedes" in fm_data:
+        raw_supersedes = fm_data["supersedes"]
+        if not isinstance(raw_supersedes, list):
+            raise ValidationError("Frontmatter supersedes must be a list.")
+        supersedes = tuple(sorted({parse_memory_uri(s).raw for s in raw_supersedes}))
+    else:
+        supersedes = ()
+
+    if "superseded_by" in fm_data and fm_data["superseded_by"] not in (None, ""):
+        raw_superseded_by = fm_data["superseded_by"]
+        if not isinstance(raw_superseded_by, str):
+            raise ValidationError("Frontmatter superseded_by must be a memory:// URI string.")
+        superseded_by = parse_memory_uri(raw_superseded_by).raw
+        if status == "active":
+            raise ValidationError("Frontmatter superseded_by is forbidden when status is 'active'.")
+    else:
+        superseded_by = ""
+
+    if "code_refs" in fm_data:
+        raw_code_refs = fm_data["code_refs"]
+        if not isinstance(raw_code_refs, list):
+            raise ValidationError("Frontmatter code_refs must be a list.")
+        code_refs = tuple(sorted({validate_code_ref(c) for c in raw_code_refs}))
+    else:
+        code_refs = ()
+
     digest = hashlib.sha256(raw_bytes).hexdigest()
     meta = DocumentMeta(
         uri=uri.raw,
@@ -331,6 +380,11 @@ def parse_markdown_document(raw_bytes: bytes, uri: MemoryUri) -> DocumentRecord:
         sha256=digest,
         size_bytes=len(raw_bytes),
         schema_version=SCHEMA_VERSION,
+        pinned=pinned,
+        status=status,
+        supersedes=supersedes,
+        superseded_by=superseded_by,
+        code_refs=code_refs,
     )
     return DocumentRecord(meta=meta, body=body, extra_frontmatter=extra)
 
@@ -338,6 +392,13 @@ def parse_markdown_document(raw_bytes: bytes, uri: MemoryUri) -> DocumentRecord:
 def serialize_markdown_document(doc: DocumentRecord) -> bytes:
     """Serialize DocumentRecord into canonical LF UTF-8 Markdown without BOM or sha256."""
     meta = doc.meta
+    status = validate_status(meta.status)
+    superseded_by = ""
+    if meta.superseded_by:
+        if status == "active":
+            raise ValidationError("superseded_by is forbidden when status is 'active'.")
+        superseded_by = parse_memory_uri(meta.superseded_by).raw
+
     lines: list[str] = [
         "---",
         f"schema_version: {SCHEMA_VERSION}",
@@ -366,6 +427,22 @@ def serialize_markdown_document(doc: DocumentRecord) -> bytes:
         lines.append("source_uris:")
         for src in sorted(set(meta.source_uris)):
             lines.append(f"  - {src}")
+    lines.append(f"pinned: {'true' if meta.pinned else 'false'}")
+    lines.append(f"status: {status}")
+    if meta.supersedes:
+        lines.append("supersedes:")
+        for sup in sorted({parse_memory_uri(s).raw for s in meta.supersedes}):
+            lines.append(f"  - {sup}")
+    else:
+        lines.append("supersedes: []")
+    if status == "superseded" and superseded_by:
+        lines.append(f"superseded_by: {superseded_by}")
+    if meta.code_refs:
+        lines.append("code_refs:")
+        for ref in sorted({validate_code_ref(c) for c in meta.code_refs}):
+            lines.append(f"  - {_format_scalar(ref)}")
+    else:
+        lines.append("code_refs: []")
     for _, raw_block in sorted(doc.extra_frontmatter, key=lambda pair: pair[0]):
         lines.append(raw_block)
     lines.append("---")

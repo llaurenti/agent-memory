@@ -164,6 +164,11 @@ class AccessScope:
         canonical = uri.raw if isinstance(uri, MemoryUri) else parse_memory_uri(uri).raw
         return _match_patterns(self.write_scopes, canonical)
 
+    def can_read_namespace(self, namespace: str) -> bool:
+        """Return True iff read_scopes grant full-namespace access (fail-closed for single-doc scopes)."""
+        ns = validate_namespace(namespace)
+        return "memory://*" in self.read_scopes or f"memory://{ns}/*" in self.read_scopes
+
     def can_reindex(self) -> bool:
         """Return True iff full-vault maintenance scope memory://* is in both read and write."""
         return "memory://*" in self.read_scopes and "memory://*" in self.write_scopes
