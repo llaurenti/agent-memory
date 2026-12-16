@@ -1,112 +1,36 @@
-"""MCP tool schemas, JSON serializers, and pinned actor/scope dispatcher."""
+"""MCP tool schemas and pinned actor/scope dispatcher."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from agent_memory.domain import (
-    AccessScope,
-    ClaimCheckRef,
-    DocumentMeta,
-    DocumentRecord,
-    PutResult,
-    ReindexReport,
-    SearchHit,
-    SearchResponse,
-    ValidationError,
-    VerifyResult,
-    parse_actor_id,
+from agent_memory.adapters.serializers import (
+    claim_check_to_dict,
+    meta_to_dict,
+    put_result_to_dict,
+    record_to_dict,
+    reindex_report_to_dict,
+    search_hit_to_dict,
+    search_response_to_dict,
+    usage_stats_row_to_dict,
+    verify_result_to_dict,
 )
+from agent_memory.domain import AccessScope, ValidationError, parse_actor_id
 from agent_memory.services import MemoryService
 
-
-def claim_check_to_dict(ref: ClaimCheckRef) -> dict[str, str]:
-    return {"uri": ref.uri, "sha256": ref.sha256, "claim_check": ref.as_fragment()}
-
-
-def meta_to_dict(meta: DocumentMeta) -> dict[str, Any]:
-    return {
-        "schema_version": meta.schema_version,
-        "uri": meta.uri,
-        "kind": meta.kind,
-        "title": meta.title,
-        "tags": list(meta.tags),
-        "author": meta.author,
-        "created_at": meta.created_at,
-        "updated_at": meta.updated_at,
-        "trace_id": meta.trace_id,
-        "envelope_id": meta.envelope_id,
-        "source_uris": list(meta.source_uris),
-        "sha256": meta.sha256,
-        "size_bytes": meta.size_bytes,
-    }
-
-
-def record_to_dict(doc: DocumentRecord) -> dict[str, Any]:
-    return {
-        "meta": meta_to_dict(doc.meta),
-        "body": doc.body,
-        "extra_frontmatter": [{"key": k, "raw": v} for k, v in doc.extra_frontmatter],
-    }
-
-
-def put_result_to_dict(res: PutResult) -> dict[str, Any]:
-    return {
-        "claim_check": claim_check_to_dict(res.claim_check),
-        "meta": meta_to_dict(res.meta),
-        "created": res.created,
-        "redactions_applied": res.redactions_applied,
-        "redacted_rules": list(res.redacted_rules),
-        "embedding_status": res.embedding_status,
-        "embedding_reason": res.embedding_reason,
-    }
-
-
-def verify_result_to_dict(res: VerifyResult) -> dict[str, Any]:
-    return {
-        "uri": res.uri,
-        "expected_sha256": res.expected_sha256,
-        "actual_sha256": res.actual_sha256,
-        "ok": res.ok,
-        "size_bytes": res.size_bytes,
-    }
-
-
-def search_hit_to_dict(hit: SearchHit) -> dict[str, Any]:
-    return {
-        "claim_check": claim_check_to_dict(hit.claim_check),
-        "kind": hit.kind,
-        "title": hit.title,
-        "tags": list(hit.tags),
-        "author": hit.author,
-        "updated_at": hit.updated_at,
-        "snippet": hit.snippet,
-        "score": hit.score,
-        "bm25_rank": hit.bm25_rank,
-        "vector_rank": hit.vector_rank,
-    }
-
-
-def search_response_to_dict(resp: SearchResponse) -> dict[str, Any]:
-    return {
-        "query": resp.query,
-        "hits": [search_hit_to_dict(h) for h in resp.hits],
-        "search_mode": resp.search_mode,
-        "degraded": resp.degraded,
-        "degraded_reason": resp.degraded_reason,
-        "vector_indexed_count": resp.vector_indexed_count,
-        "total_indexed_count": resp.total_indexed_count,
-    }
-
-
-def reindex_report_to_dict(rep: ReindexReport) -> dict[str, Any]:
-    return {
-        "indexed": rep.indexed,
-        "skipped": rep.skipped,
-        "warnings": list(rep.warnings),
-        "embedding_status": rep.embedding_status,
-    }
-
+__all__ = [
+    "MCP_TOOLS",
+    "McpToolDispatcher",
+    "claim_check_to_dict",
+    "meta_to_dict",
+    "put_result_to_dict",
+    "record_to_dict",
+    "reindex_report_to_dict",
+    "search_hit_to_dict",
+    "search_response_to_dict",
+    "usage_stats_row_to_dict",
+    "verify_result_to_dict",
+]
 
 MCP_TOOLS: list[dict[str, Any]] = [
     {
@@ -124,6 +48,11 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "envelope_id": {"type": "string"},
                 "source_uris": {"type": "array", "items": {"type": "string"}},
                 "expected_sha256": {"type": "string"},
+                "pinned": {"type": "boolean", "default": False},
+                "status": {"type": "string", "enum": ["active", "superseded"], "default": "active"},
+                "supersedes": {"type": "array", "items": {"type": "string"}},
+                "superseded_by": {"type": "string"},
+                "code_refs": {"type": "array", "items": {"type": "string"}},
             },
             "required": ["uri", "kind", "title", "body"],
             "additionalProperties": False,
@@ -137,6 +66,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "uri": {"type": "string"},
                 "expected_sha256": {"type": "string"},
+                "no_track": {"type": "boolean", "default": False},
+                "trace_id": {"type": "string"},
             },
             "required": ["uri"],
             "additionalProperties": False,
@@ -157,7 +88,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "memory_search",
-        "description": "Search scoped memory documents via BM25 or hybrid RRF with on-disk freshness check.",
+        "description": "Search scoped memory documents via BM25 or hybrid RRF with pre-RRF relevance floors.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -166,6 +97,9 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "namespace": {"type": "string"},
                 "kind": {"type": "string", "enum": ["note", "session", "decision", "artifact"]},
                 "tags": {"type": "array", "items": {"type": "string"}},
+                "min_bm25": {"type": "number"},
+                "min_cosine": {"type": "number"},
+                "include_superseded": {"type": "boolean", "default": False},
             },
             "required": ["query"],
             "additionalProperties": False,
@@ -181,6 +115,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "kind": {"type": "string", "enum": ["note", "session", "decision", "artifact"]},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "limit": {"type": "integer", "default": 50},
+                "include_superseded": {"type": "boolean", "default": False},
             },
             "additionalProperties": False,
         },
@@ -195,6 +130,55 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "expected_sha256": {"type": "string"},
             },
             "required": ["uri"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "memory_stats",
+        "description": "Query projected per-URI usage counters from the disposable index.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "default": 50},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "memory_record_inject",
+        "description": "Append usage telemetry 'inject' events for scoped memory URIs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "uris": {"type": "array", "items": {"type": "string"}},
+                "trace_id": {"type": "string"},
+            },
+            "required": ["uris"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "memory_record_cite",
+        "description": "Append usage telemetry 'cite' events for scoped memory URIs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "uris": {"type": "array", "items": {"type": "string"}},
+                "trace_id": {"type": "string"},
+            },
+            "required": ["uris"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "memory_read_index",
+        "description": "Read deterministic <namespace>/INDEX.md (enforces full-namespace read_scopes ACL).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "namespace": {"type": "string"},
+            },
+            "required": ["namespace"],
             "additionalProperties": False,
         },
     },
@@ -239,10 +223,35 @@ def _opt_int(args: dict[str, Any], key: str, default: int) -> int:
     return val
 
 
+def _opt_bool(args: dict[str, Any], key: str, default: bool = False) -> bool:
+    val = args.get(key)
+    if val is None:
+        return default
+    if not isinstance(val, bool):
+        raise ValidationError(f"Argument {key!r} must be a boolean.")
+    return val
+
+
+def _opt_float_or_none(args: dict[str, Any], key: str) -> float | None:
+    val = args.get(key)
+    if val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValidationError(f"Argument {key!r} must be a number.")
+    return float(val)
+
+
 def _opt_str_list(args: dict[str, Any], key: str) -> list[str]:
     val = args.get(key)
     if val is None:
         return []
+    if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+        raise ValidationError(f"Argument {key!r} must be a list of strings.")
+    return list(val)
+
+
+def _req_str_list(args: dict[str, Any], key: str) -> list[str]:
+    val = args.get(key)
     if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
         raise ValidationError(f"Argument {key!r} must be a list of strings.")
     return list(val)
@@ -281,6 +290,11 @@ class McpToolDispatcher:
                 envelope_id=_opt_str(args, "envelope_id", ""),
                 source_uris=_opt_str_list(args, "source_uris"),
                 expected_sha256=_opt_str_or_none(args, "expected_sha256"),
+                pinned=_opt_bool(args, "pinned", False),
+                status=_opt_str(args, "status", "active"),
+                supersedes=_opt_str_list(args, "supersedes"),
+                superseded_by=_opt_str(args, "superseded_by", ""),
+                code_refs=_opt_str_list(args, "code_refs"),
             )
             return put_result_to_dict(res)
 
@@ -289,6 +303,9 @@ class McpToolDispatcher:
                 uri=_req_str(args, "uri"),
                 scope=self._scope,
                 expected_sha256=_opt_str_or_none(args, "expected_sha256"),
+                track=not _opt_bool(args, "no_track", False),
+                actor=self._actor,
+                trace_id=_opt_str(args, "trace_id", ""),
             )
             return {"document": record_to_dict(doc)}
 
@@ -308,6 +325,9 @@ class McpToolDispatcher:
                 namespace=_opt_str_or_none(args, "namespace"),
                 kind=_opt_str_or_none(args, "kind"),
                 tags=_opt_str_list(args, "tags"),
+                min_bm25=_opt_float_or_none(args, "min_bm25"),
+                min_cosine=_opt_float_or_none(args, "min_cosine"),
+                include_superseded=_opt_bool(args, "include_superseded", False),
             )
             return search_response_to_dict(resp)
 
@@ -318,6 +338,7 @@ class McpToolDispatcher:
                 kind=_opt_str_or_none(args, "kind"),
                 tags=_opt_str_list(args, "tags"),
                 limit=_opt_int(args, "limit", 50),
+                include_superseded=_opt_bool(args, "include_superseded", False),
             )
             return {"documents": [meta_to_dict(m) for m in metas]}
 
@@ -328,5 +349,26 @@ class McpToolDispatcher:
                 expected_sha256=_opt_str_or_none(args, "expected_sha256"),
             )
             return {"uri": _req_str(args, "uri"), "deleted": deleted}
+
+        if name == "memory_stats":
+            rows = self._service.stats(scope=self._scope, limit=_opt_int(args, "limit", 50))
+            return {"stats": [usage_stats_row_to_dict(r) for r in rows]}
+
+        if name in {"memory_record_inject", "memory_record_cite"}:
+            op = "inject" if name == "memory_record_inject" else "cite"
+            uris = _req_str_list(args, "uris")
+            count = self._service.record_usage(
+                op=op,
+                uris=uris,
+                actor=self._actor,
+                scope=self._scope,
+                trace_id=_opt_str(args, "trace_id", ""),
+            )
+            return {"op": op, "recorded": count, "uris": uris}
+
+        if name == "memory_read_index":
+            ns = _req_str(args, "namespace")
+            content = self._service.read_index(namespace=ns, scope=self._scope)
+            return {"namespace": ns, "content": content}
 
         raise ValidationError(f"Unknown MCP tool: {name!r}")

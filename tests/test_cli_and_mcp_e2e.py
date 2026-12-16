@@ -54,9 +54,22 @@ class SurfaceBoundaryTests(unittest.TestCase):
         commands = set(sub_actions[0].choices.keys())
         self.assertEqual(
             commands,
-            {"put", "get", "verify", "search", "list", "delete", "reindex", "mcp"},
+            {
+                "put",
+                "get",
+                "verify",
+                "search",
+                "list",
+                "index",
+                "delete",
+                "reindex",
+                "record-inject",
+                "record-cite",
+                "stats",
+                "mcp",
+            },
         )
-        forbidden_cmds = {"remind", "due", "notify", "schedule", "stats"}
+        forbidden_cmds = {"remind", "due", "notify", "schedule"}
         self.assertTrue(commands.isdisjoint(forbidden_cmds))
 
         all_opts: set[str] = set()
@@ -85,6 +98,10 @@ class SurfaceBoundaryTests(unittest.TestCase):
                 "memory_search",
                 "memory_list",
                 "memory_delete",
+                "memory_stats",
+                "memory_record_inject",
+                "memory_record_cite",
+                "memory_read_index",
             },
         )
 
@@ -297,7 +314,7 @@ class McpStdioE2ETests(unittest.TestCase):
             # notification produces no response -> 6 responses (ids 1..6)
             self.assertEqual([r["id"] for r in lines], [1, 2, 3, 4, 5, 6])
             self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "agent-memory")
-            self.assertEqual(len(lines[2]["result"]["tools"]), 6)
+            self.assertEqual(len(lines[2]["result"]["tools"]), 10)
 
             put_payload = json.loads(lines[3]["result"]["content"][0]["text"])
             self.assertFalse(lines[3]["result"]["isError"])
